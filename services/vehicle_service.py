@@ -10,6 +10,10 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 REPORT_DIR = "uploads/reports"
 USAGE_MAX_ROWS = 10
 
+ACTIVE_LOG_STATUSES = ["On Trip", "In Progress"]
+STATE_LABEL = {"On Trip": "sedang berjalan", "In Progress": "sedang berjalan", "Completet": "selesai"}
+
+
 EXCEL_COLUMNS = {
     "log_id": "Log ID", "vehicle_name": "Mobil", "license_plate": "Plat Nomor",
     "driver_name": "Driver", "passengers": "Penumpang", "destination": "Tujuan",
@@ -91,7 +95,7 @@ def format_summary(rows: List[dict], start: date, end: date) -> str:
         return f"Laporan Kendaraan ({period})\nTidak ada perjalanan pada periode ini."
 
     done = [r for r in rows if r["status"] == "Completed"]
-    active = [r for r in rows if r["status"] == "In Progress"]
+    active = [r for r in rows if r["status"] in AC]
     total_km = sum(
         r["end_km"] - r["start_km"]
         for r in done
@@ -127,17 +131,26 @@ def format_usage(rows: List[dict], start: date, end: date, max_rows: int = USAGE
     
 def get_status_summary() -> str:
     db = firestore.client()
-    available, maintenance, in_use = [], [], []
+
+    active_logs = {}
+    for doc in db.collection("trip_logs").where(filter=FieldFilter("log_status", "in", ACTIVE_LOG_STATUSES)).stream():
+        x = doc.to_dict()
+        active_logs[x.get()]
+
+
+    available, maintenance, in_use, other = [], [], [], []
     for d in db.collection("vehicles").stream():
         v = d.to_dict()
         label = f"{v.get('name', '?')} ({v.get('license_plate', '-')})"
         status = v.get("status")
-        if status == "Available":
+        if d.id in active_logs:
+            in_use.append((d.id, label))
+        elif status == "Available":
             available.append(label)
         elif status == "Maintenance":
             maintenance.append(label)
-        elif status == "In Use":
-            in_use.append((d.id, label))
+        else:
+            other.append(f"{label} [{status}]")
 
     active_logs = {}
     for doc in db.collection("trip_logs").where(filter=FieldFilter("log_status", "==", "In Progress")).stream():
@@ -159,4 +172,7 @@ def get_status_summary() -> str:
         lines.append(" -")
     lines.append(f"Maintenance ({len(maintenance)}):")
     lines += [f" - {m}" for m in maintenance] or [" -"]
+    if other: 
+        lines.append(f"Lainnya ({len(other)}):")
+        lines += [f" - {o}" for o in other]
     return "\n".join(lines)
