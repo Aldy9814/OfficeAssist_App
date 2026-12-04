@@ -18,6 +18,7 @@
         const {useState, useEffect, useRef} = React;
 
         const UNREGISTERED = '6280000000000';
+        const REQUEST_TIMEOUT_MS = 6000;
         const SUGGESTIONS = [
             'status kendaraan',
             'laporan kendaraan minggu lalu',
@@ -76,7 +77,29 @@
             return (
                 <div style={{display: 'flex', justifyContent: isUser ? 'flex-end': 'flex-start', marginBottom: '10px'}}>
                     <div style={bubbleStyle}>
-                        {m.kind === 'file' ? (
+                        {m.kind === 'broadcast' ? (
+                            <div className="text-center">
+                                <div className="small fw-bold mb-1" style={{ color: m.error ? '#842029' : '#0d6efd'}}>
+                                    <i classname="bi bi-megaphone me-1"></i>Broadcast #{m.broadcastId}{m.error ? ' - GAGAL dikirim ke nomor ini' : ''}
+                                </div>
+                                {m.fileUrl ? (
+                                    m.isImage ? (
+                                        <a href={m.fileUrl} target="_blank" rel="noreferrer">
+                                            <img src={m.fileUrl} alt={m.filename} style={{ maxWidth: '100%', borderRadius: '8px', marginBottom: '6px'}} />
+                                        </a>
+                                    ) : (
+                                        
+                                        <a href={m.fileUrl} download className="d-flex align-items-center text-decoration-none mb-2" style={{ color: 'inherit'}}>
+                                            <i className="bi bi-file-earmark-text fs-2 me-2 text-primary"></i>
+                                            <div className="fw-bold">{m.filename}</div>
+                                        </a>
+                                    )
+                                ) : (m.filename ? <div className="small text-danger mb-1">Lampiran tidak ditemukan di server: {m.filename}</div> :null)}
+                                <div style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word'}}>{m.text}</div>
+                                {m.detail ? <div className="small text-muted mt-1">{m.detail}</div> : null}
+                                <div className="small text-muted mt-1">via {m.provider || '-'}</div>
+                            </div>
+                        ) : m.kind === 'file' ? (
                             <a href={m.url} download className="d-flex align-items-center text-decoration-none" style={{ color: 'inherit'}}>
                                 <i className="bi bi-file-earmark-excel fs-2 me-2 text-success"></i>
                                 <div>
@@ -106,6 +129,8 @@
             const nowLabel = () => new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit'});
             const idRef = useRef(1);
             const endRef = useRef(null);
+            const inputRef = useRef(null);
+            const lastInboxRef = useRef(null);
             const greeting = {
                 id: 0,
                 role: 'bot',
@@ -147,6 +172,35 @@
             }, []);
 
             useEffect(() => {
+                lastInboxRef.current = null;
+                if (!sender) return;
+                let stop = false;
+                const poll = async () => {
+                    if (document.hidden) retrun;
+                    try {
+                        const after = lastInboxRef.current;
+                        const url = '/api/chat/inbox?sender=' + encodeURIComponent(sender) + (after === null ? '' : '&after=' + after);
+                        const res = await fetch(url);
+                        if (!res.ok) return;
+                        const data = await res.json();
+                        if (stop) return;
+                        lastInboxRef.current == data.last_id;
+                        (data.messages || []).forEach((b) => {
+                            const failed = b.status === 'failed';
+                            assMsg({
+                                role: 'bot', kind: 'broadcast', error: failed, broadcastId: b.broadcast_id,
+                                text: b.message, detail: failed ? b.errror : null, provider: b.provider,
+                                filename: b.filename, fileUrl: b.fileUrl, isImage: b.is_image
+                            });
+                        });
+                    } catch (e) {/* jaringan putus: coba lagi pada interval berikutnya */}
+                };
+                poll();
+                const timer = setInterval(poll, 3000);
+                return () => {stop = true; clearInterval(timer);};
+            }, [sender]);
+
+            useEffect(() => {
                 if (endRef.current) { endRef.current.scrollIntoView({ behavior: 'smooth' });}
             }, [messages, loading]);
 
@@ -160,33 +214,45 @@
                 setInput('');
                 addMsg({role: 'user', kind: 'text', text: text});
                 setLoading(true);
+
+                const ctrl = new AbortController();
+                const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS)
                 try {
                     const res = await fetch('/api/chat/send', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ sender: sender, text: text})
+                        body: JSON.stringify({ sender: sender, text: text}),
+                        signal: ctrl.signal
                     });
                     if (res.status === 401) { window.location.href = '/login'; return; }
-                    const data = await res.json();
-                    if (!res.ok) {throw new Error(data.detail || 'Permintaan gagal'); }
                     
+                    let data = null;
+                    try { data = await res.json(); } catch (_) { /* respons bukan JSON (mis 500) */}
+                    if (!res.ok || !data) {
+                        const d = data && data.detail;
+                        throw new Error(typeof d === 'string' ? d : 'Server error (HTTP ' + res.status + ')');
+                    }
+
                     const replies = data.replies || [];
                     if (replies.length === 0){
-                        setLoading(false);
+                        addMsg({ role: 'bot', kind: 'text', text: '(bot tidak mengirim balasan)', meta: data.meta});
                     } else {
-                    replies.forEach((r,i) => {
-                        setTimeout(() => {
+                        replies.forEach((r,i) => {
                             const isLast = i === replies.length - 1;
-                            addMsg(Object.assign({ role: 'bot', kind: r.type }, r, isLast ? { meta: data.meta}: {}));
-                            if (isLast){
-                                setLoading(false);
-                            }
-                        }, i * 450);
-                    });
+                            addMsg(Object.assign({ role: 'bot', kind: r.type }, r, isLast ? { meta: data.meta}: {})); 
+                        });
                     }
                 } catch (e) {
+                    console.error(e);
+                    const msg = e.name === 'AbortError'
+                        ? 'Server tidak merespon dalam ' + (REQUEST_TIMEOUT_MS / 1000) + ' detik.'
+                        : e.message;
                     addMsg({ role: 'bot', kind: 'text', error: true, text: 'Terjadi kesalahan: ' + e.message });
+                    
+                } finally {
+                    clearTimeout(timer);
                     setLoading(false);
+                    if (inputRef.current) inputRef.current.focus();
                 }
             };
 

@@ -6,14 +6,24 @@ import logging
 from datetime import datetime
 from typing import List, Optional, Tuple
 
+from services import delivery_log
 from services.wa_client import ConsoleClient
 
 log = logging.getLogger("broadcast")
 _engine = None
+_claim_warned = False
 
 ALL_KEYWORDS = {"all", "semua", "semua karyawan", "all employees", "*"}
 PREFIXES = ("divisi:", "division:", "div:", "karyawan:", "employee:")
 
+STATUS_PENDING = "pending"
+STATUS_PROCESSING = "processing"
+STATUS_OK = "sukses"
+STATUS_FAILED = "gagal"
+
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+CAPTION_LIMIT = 1024
+ 
 def _get_engine():
     global _engine
     if _engine is None:
@@ -21,10 +31,24 @@ def _get_engine():
         _engine = create_engine(os.getenv("DATABASE_URL"))
     return _engine
 
+def _now() -> datetime:
+    tzname = os.getenv("APP_TIMEZONE")
+    if tzname:
+        try: 
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(tzname)).replace(tzinfo=None)
+        except Exception:
+            log.warning("APP_TIMEZONE '%s' tidak valid; memakai jam server", tzname)
+    return datetime.now()
+
 def clean_phone(raw) -> str:
     digits = re.sub(r"\D", "", str(raw or ""))
+    if digits.startswith("00"):
+        digits = digits[2:]
     if digits.startswith("0"):
         digits = "62" + digits[1:]
+    if digits.startswith("620"):
+        digits = "62" + digits[3:]
     return digits
 
 def _tokens(target) -> List[str]:
@@ -105,6 +129,23 @@ def _set_status(broadcast_id: int, status: str) -> None:
         conn.execute(text("UPDATE broadcast_schedules SET status = :s WHERE id = :id"),
                      {"s": status, "id": broadcast_id})
 
+def _claim(broadcast_id: int) -> bool:
+    global _claim_warned
+    from sqlalchemy import text
+    try:
+        with _get_engine().begin() as conn:
+            res = conn.execute(text(
+                "UPDATE broadcast_schedules SET status = :new WHERE id = :id AND status = :old"
+            ), {"new": STATUS_PROCESSING, "id": broadcast_id, "old": STATUS_PENDING})
+            return res.rowcount == 1
+    except Exception as e:
+        if not _claim_warned:
+            log.warning("Tidak bisa mengisi status 'processing' (%s). Jika kolom status bertipe ENUM, jalankan: "
+                        "ALTER TABLE broadcast_schedules MODIFY status " 
+                        "ENUM('pending', 'processing', 'sukses', 'gagal') NOT NULL DEFAULT 'pending'", e)
+            _claim_warned = True
+        return True
+            
 def process_broadcast(b: dict, employees: List[dict], client, dry_run: bool = True,
                       update_status: bool = False, delay: float = 0.0) -> dict:
     recipients, unmatched = resolve_recipients(b.get("target_audience"), employees)
@@ -112,6 +153,7 @@ def process_broadcast(b: dict, employees: List[dict], client, dry_run: bool = Tr
     atype = (b.get("attachment_type") or "teks").lower()
     path = b.get("file_path") or ""
     use_file = atype != "teks" and bool(path)
+    provider = type(client).__name__
 
     notes = []
     if atype != "teks" and not path:
@@ -119,6 +161,10 @@ def process_broadcast(b: dict, employees: List[dict], client, dry_run: bool = Tr
     file_error = f"file tidak ditemukan: {path}" if use_file and not os.path.exists(path) else None
     if file_error:
         notes.append(file_error)
+    if use_file and atype == "gambar" and not path.lower().endswith(IMAGE_EXT):
+        notes.append("attachment_type 'gambar' tetapi extensi file bukan gambar")
+    if use_file and len(message) > CAPTION_LIMIT:
+        notes.append(f"caption  {len(message)} karakter; WhatsApp Cloud API membatasi {CAPTION_LIMIT}")
     if unmatched:
         notes.append(f"target tidak cocok: {', '.join(unmatched)}")
     if not recipients:
@@ -127,36 +173,62 @@ def process_broadcast(b: dict, employees: List[dict], client, dry_run: bool = Tr
         notes.append("pesan kosong")
 
     results, ok, failed = [], 0, 0
+    seen_phones = set()
     for i, emp in enumerate(recipients):
         phone = clean_phone(emp.get("whatsapp_number"))
         row = {"employee_id": emp.get("employee_id"), "name": emp.get("full_name"), "phone": phone}
+        duplicate = phone in seen_phones
+        if phone:
+            seen_phones.add(phone)
+        outcome, err, msg_id, attempted = None, None, None, False
+
         if not phone:
             row["result"] = "skipped: nomor kosong"
             failed += 1
+        elif not 8 <= len(phone) <= 15:
+            row["result"] = f"skipped: nomor tidak valid ({phone})"
+            failed += 1
+        elif duplicate:
+            row["result"] = "skipped: nomor duplicate"
         elif file_error:
             row["result"] = ("would_fail: " if dry_run else "failed: ") + file_error
             failed += 1
+            outcome, err = "failed", file_error
         elif dry_run:
             row["result"] = "would_send"
             ok += 1
         else:
+            attempted = True
             try:
                 if use_file:
-                    client.send_file(phone, path, caption=message)
+                    msg_id = client.send_file(phone, path, caption=message)
                 else:
-                    client.send_text(phone, message)
+                    msg_id = client.send_text(phone, message)
                 row["result"] = "sent"
+                outcome = "sent"
                 ok += 1
             except Exception as e:
-                row["result"] = f"failed: {e}"
+                err = str(e) or type(e).__name__
+                row["result"] = f"failed: {err}"
+                outcome = "failed"
                 failed += 1
-            if delay and  i < len(recipients) - 1:
-                time.sleep(delay)
+
+        if outcome and not dry_run:
+            delivery_log.record(
+                b.get("id"), emp.get("employee_id"), phone, outcome, error=err, provider=provider,
+                provider_message_id=msg_id, attachment_type=atype if use_file else "teks",
+                file_path=path if use_file else None, message=message
+            )
         results.append(row)
+        if attempted and delay and i < len(recipients) - 1:
+            time.sleep(delay)
+
+    if not dry_run and failed and ok:
+        notes.append(f"{failed} dari {ok + failed} penerima gagal")
 
     status_after = None
     if not dry_run and update_status:
-        status_after = "sukses" if ok > 0 else "gagal"
+        status_after = STATUS_OK if ok > 0 else STATUS_FAILED
         try:
             _set_status(b["id"], status_after)
         except Exception as e:
@@ -190,27 +262,45 @@ def run_due(client, dry_run: bool = True, broadcast_id: Optional[int] = None, on
             params = {}
             if only_due:
                 q += " AND scheduled_time <= :now"
-                params["now"] = datetime.now()
+                params["now"] = _now()
             rows = conn.execute(text(
                 q + " ORDER BY scheduled_time ASC"
             ), params).fetchall()
         employees = [dict(r._mapping) for r in conn.execute(text(
             "SELECT employee_id, full_name, whatsapp_number, division FROM employees"
-        )).fetchall()]
+        )).fetchall()] if rows else []
 
     if broadcast_id is not None and not rows:
         return [{"id": broadcast_id, "skipped": "broadcast tidak ditemukan"}]
+    if not rows:
+        return []
 
     delay = 0.0 if isinstance(client, ConsoleClient) else float(os.getenv("BROADCAST_DELAY_SECONDS", "2"))
     results = []
     for r in rows:
         b = dict(r._mapping)
-        if not dry_run and update_status and str(b.get("status")).lower() != "pending" and not force:
+        status = str(b.get("status")).lower()
+        if not dry_run and update_status and status != STATUS_PENDING and not force:
             results.append({
                 "id": b.get("id"),
                 "skipped": f"status '{b.get('status')}' bukan pending (pakai force=true untuk kirim ulang)"
             })
             continue
-        results.append(process_broadcast(b, employees, client, dry_run, update_status, delay))
+        claimed = False
+        if not dry_run and update_status and status == STATUS_PENDING:
+            if not _claim(b["id"]):
+                results.append({"id": b.get("id"), "skipped": "sudah diambil proses lain"})
+                continue
+            claimed = True
+        try:
+            results.append(process_broadcast(b, employees, client, dry_run, update_status, delay))
+        except Exception as e:
+            log.exception("Broadcast #%s gagal diproses", b.get("id"))
+            if claimed:
+                try:
+                    _set_status(b["id"], STATUS_FAILED)
+                except Exception:
+                    log.exception("Broadcast #%s: gagal mengembalikan status", b.get("id"))
+            results.append({"id": b.get("id"), "error": f"{type(e).__name__}: {e}"})
     return results
         

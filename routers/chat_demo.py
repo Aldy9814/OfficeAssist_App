@@ -1,9 +1,14 @@
+import mimetypes
+import os
+from typing import Optional
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from services.chat_demo import REPORT_MIME, ChatError, resolve_report_file, run_chat
+from services.chat_demo import (REPORT_MIME, ChatError, inbox_view, resolve_delivery_file,
+                                resolve_report_file, run_chat)
 from services.dispatcher import _get_engine
 
 router = APIRouter(prefix="/api/chat", tags=["Chat Demo"])
@@ -34,3 +39,18 @@ def chat_file(filename: str):
     if not path:
         raise HTTPException(status_code=404, detail="File tidak ditemukan")
     return FileResponse(path, filename=filename, media_type=REPORT_MIME)
+
+@router.get("/inbox")
+def chat_inbox(sender: str, after: Optional[int] = None, limit: int = 5):
+    try:
+        return inbox_view(sender, after, limit)
+    except ChatError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@router.get("/inbox/file/{delivery_id}")
+def chat_inbox_file(delivery_id: int):
+    path = resolve_delivery_file(delivery_id)
+    if not path:
+        raise HTTPException(status_code=404, detail="File tidak ditemukan")
+    name = os.path.basename(path)
+    return FileResponse(path, filename=name, media_type=mimetypes.guess_type(name)[0] or "application/octet-stream")

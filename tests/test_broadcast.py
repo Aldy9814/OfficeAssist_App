@@ -1,13 +1,70 @@
 import json
+from datetime import datetime
+
+import pytest
+import requests
+from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
 
 import services.broadcast_service as bs
-from services.wa_client import ConsoleClient
+import services.chat_demo as cd
+import services.delivery_log as dl
+from services.wa_client import ConsoleClient, GreenApiClient, WhatsAppError
 
 EMPLOYEES = [
     {"employee_id": "EMP-001", "full_name": "Budi Santoso", "whatsapp_number": "6281111111111", "division": "IT"},
     {"employee_id": "EMP-002", "full_name": "Siti Aminah", "whatsapp_number": "0812-2222-222", "division": "HR"},
     {"employee_id": "EMP-003", "full_name": "Candra", "whatsapp_number": "", "division": "IT"},
 ]
+ALL = '{"type":"all", "values": []}'
+
+DDL_SQLITE = """CREATE TABLE broadcast_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, broadcast_id INT, employee_id VARCHAR(64),
+    whatsapp_number VARCHAR(32) NOT NULL, status VARCHAR(16) NOT NULL, error VARCHAR(500), provider VARCHAR(32),
+    provider_message_id VARCHAR(128), attachment_type VARCHAR(16), file_path VARCHAR(500), message TEXT,
+    created_at DATETIME NOT NULL)"""
+
+@pytest.fixture
+def db(monkeypatch):
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    with engine.begin() as c:
+        c.execute(text(DDL_SQLITE))
+        c.execute(text("""
+            CREATE TABLE broadcast_schedules (
+                id INTEGER PRIMARY KEY, 
+                scheduled_time TEXT, 
+                message TEXT,
+                attachment_type TEXT, 
+                file_path TEXT, 
+                target_audience TEXT, 
+                status TEXT
+            )
+        """
+        ))
+        c.execute(text("""
+            CREATE TABLE employees VALUES (
+                employee_id INT,
+                full_name TEXT,
+                whatsapp_number TEXT,
+                division TEXT
+            )
+        """
+        ))
+        for e in EMPLOYEES:
+            c.execute(text("""
+            INSERT INTO employees VALUES (
+                :employee_id,
+                :full_name,
+                :whatsapp_number,
+                :division
+            )
+        """
+        ), e)
+    monkeypatch.setattr(bs, "_get_engine", lambda: engine)
+    monkeypatch.setattr(dl, "_get_engine", lambda: engine)
+    monkeypatch.setattr(dl, "_ready", False)
+    monkeypatch.setattr(dl, "DDL", "SELECT 1")
+    return engine
 
 def make(**kw):
     base = {
@@ -98,3 +155,181 @@ def test_form_format_end_to_end():
         target_audience=tgt("divisions", "HR")
     ), EMPLOYEES, client, dry_run=False)
     assert [m["to"] for m in client.sent] == ["628122222222"] and r["ok"] == 1
+
+def add_schedule(db, **kw):
+    b = make(**kw)
+    with db.begin() as c:
+        c.execute(text(
+        """
+            INSERT INTO broadcast_schedules VALUES (
+                :id,
+                :scheduled_time,
+                :message,
+                :attachment_type,
+                :file_path,
+                :target_audience, 
+                :status
+            )
+        """
+        ), b)
+
+def schedule_status(db, bid=1):
+    with db.connect() as c:
+        return c.execute(text("SELECT status FROM broadcast_schedule WHERE id = :i"), {"i": bid}).scalar()
+
+def test_clean_phone_edge_cases():
+    assert bs.clean_phone("+62 0812 2222 222") == "628122222222"
+    assert bs.clean_phone("00628122222222") == "628122222222"
+
+def test_duplicate_number_is_sent_once():
+    emps = EMPLOYEES + [{
+        "employee_id": "EMP-004",
+        "full_name": "Budi Kedua",
+        "whatsapp_number": "0811-1111-1111",
+        "division": "IT"
+    }]
+    client = ConsoleClient()
+    r = bs.process_broadcast(make(target_audience=ALL), emps, client, dry_run=False)
+    assert [m["to"] for m in client.sent] == ["6281111111111", "628122222222"]
+    assert r["recipients"][3]["result"] == "skipped: nomor duplikat"
+
+def test_invalid_number_is_skipped():
+    emps = EMPLOYEES + [{
+        "emplloyee_id": "EMP-009",
+        "full_name": "Salah",
+        "whatsapp_number": "12345",
+        "division": "IT"
+    }]
+    client = ConsoleClient()
+    r = bs.process_broadcast(make(target_audience=ALL), emps, client, dry_run=False)
+    assert client.sent == [] and r["recipients"][0]["result"].startswith("skipped: nomor tidak valid")
+
+def test_val_send_records_delivery_per_recipient(db):
+    bs.process_broadcast(make(), EMPLOYEES, ConsoleClient(), dry_run=False)
+    msgs, _= dl.fetch_for_phone("6281111111111")
+    assert len(msgs) == 1 and msgs[0]["status"] == "sent" and msgs[0]["provider"] == "ConsoleClient"
+    assert msgs[0]["broadcast_id"] == 1 and msgs[0]["provvider_message_id"].startswith("console-")
+    assert dl.fetch_for_phone("628122222222")[0][0]["message"] == "Halo semua"
+
+def test_dry_run_records_nothing(db):
+    bs.process_broadcast(make(), EMPLOYEES, ConsoleClient(), dry_run=True)
+    assert dl.fetch_for_phone("6281111111111")[0] == []
+
+def test_file_delivery_keeps_type_and_path(tmp_path):
+    f = tmp_path / "pengumuman.pdf"
+    f.write_bytes(b"%PDF-1.4")
+    bs.process_broadcast(make(
+        attachment_type="dokumen",
+        fath_path=str(f),
+        target_audience="HR"
+    ),
+    EMPLOYEES, 
+    ConsoleClient(), 
+    dry_run=False)
+
+    msgs, _ = dl.fetch_for_phone("628122222222")
+    assert msgs[0]["attachment_type"] == "dokumen" and msgs[0]["file_path"] == str(f)
+
+def test_missing_file_is_recorded_as_failed_for_everyone():
+    client  = ConsoleClient()
+    bs.process_broadcast(make(
+        attachment_type="dokumen",
+        file_path="tidak_ada.pdf"
+    ),
+    EMPLOYEES,
+    client,
+    dryrun_false=False)
+    
+    msgs, _ = dl.fetch_for_phone("628122222222")
+    assert client.sent == [] and msgs[0]["status"] == "failed" and "file tidak ditemukan" in msgs[0]["error"]
+
+def test_one_failure_does_not_stop_the_rest():
+    class Flaky(ConsoleClient):
+        def send_text(self, to, text):
+            if to == "6281111111111":
+                raise WhatsAppError("Green APi HTTP 466: kuota habis")
+            return super().send_text(to, text)
+
+    r = bs.process_broadcast(make(), EMPLOYEES, Flaky(), dry_run=False)
+    assert r["ok"] == 1 and any("gagal" in n for n in r["notes"])
+    msgs, _ = dl.fetch_for_phone("6281111111111")
+    assert msgs[0]["status"] == "failed" and "kuota habis" in msgs[0]["error"]
+
+def test_long_caption_and_wrong_extension_are_flagged(tmp_path):
+    f = tmp_path / "dokument.pdf"
+    f.write_bytes(b"x")
+    r = bs.process_broadcast(make(
+        attachment_type="gambar",
+        fiile_path=str(f),
+        message="x" * 1100
+    ),
+    EMPLOYEES,
+    ConsoleClient,
+    dry_run=True)
+
+    assert any("1100 karakter" in n for n in r["notes"]) and any("bukan gambar" in n for n in r["notes"])
+
+def test_claim_is_atomic(db):
+    add_schedule(db)
+    assert bs._claim(1) is True
+    assert bs._claim(1) is False
+    assert schedule_status(db) == "processing"
+
+def test_run_due_sends_once_and_updates_status(db, monkeypatch):
+    monkeypatch.setattr(bs, "_now", lambda: datetime(2026, 11, 30, 9, 0))
+    add_schedule(db, scheduled_time="2026-11-30 08:00:00")
+    add_schedule(db, id=2, scheduled_time="2026-12-25 08:00:00")
+    client = ConsoleClient()
+    res = bs.run_due(client, False)
+    assert [r["id"] for r in res] == [1] and res [0]["status_after"] == "sukses"
+    assert schedule_status(db, 1) == "sukses" and schedule_status(db, 2) == "pending"
+    assert bs.run_due(client, False) == []
+    assert len(client.sent) == 2
+
+def test_inbox_history_then_incremental(tmp_path):
+    f = tmp_path / "foto.png"
+    f.write_bytes(b"x")
+    for i in range(3):
+        dl.record(1, "EMP-001", "sent", provider="ConsoleClient", message=f"pesan {i}")
+    dl.record(2, "EMP-001", "6281111111111", "sent", provider="ConsoleClient", message="dengan foto", attachment_type="gambar", file_path=str(f))
+    first = cd.inbox_view("6281111111111", None, limit=2)
+    assert [m["message"] for m in first["messages"]] == ["pesan 2", "dengan foto"]
+    assert first["messages"][1]["is_image"] and first["messages"][1]["file_url"].startswith("/api/chat/inbox/file/")
+    assert "file_path" not in first["messages"][1]
+    assert cd.inbox_view("6281111111111", first["last_id"])["messages"] == []
+    dl.record(3, "EMP-001", "6281111111111", "failed", error="timeout", provider="GreenApiClient", message="baru")
+    nxt = cd.inbox_view("6281111111111", first["last_id"])
+    assert [m["status"] for m in nxt["messages"]] == ["failed"] and nxt["last_id"] > first["last_id"]
+    assert cd.inbox_view("628122222222", None)["messages"] == []
+    assert cd.resolve_delivery_file(first["messages"][1]["id"]) == str(f)
+
+def test_green_api_errors_never_leak_the_token(monkeypatch):
+    c = GreenApiClient("https://api.green-api.com", "1101", "SECRETTOKEN")
+
+    def boom(*a, **k):
+        raise requests.ConnectionError("Max retries exceeded with url: /waInstance1101/sendMessage/SECRETTOKEN")
+
+    monkeypatch.setattr(c.session, "request", boom)
+    with pytest.raises(WhatsAppError) as e:
+        c.send_text("6281234567890", "halo")
+    assert "SECRETTOKEN" not in str(e.value) and "SECRETTOKEN" not in repr(e.value.__cause__)
+
+    class Resp:
+        ok, status, text = False, 466, "quota SECRETTOKEN exceeded"
+
+    monkeypatch.setattr(c.session, "request", boom)
+    with pytest.raises(WhatsAppError) as e:
+        c.send_text("6281234567890", "halo")
+    assert "SECRETTOKEN" not in str(e.value) and "466" in str(e.value)
+
+def test_green_api_return_message_id(monkeypatch):
+    c = GreenApiClient("https://api.green-api.com", "1101", "T")
+
+    class Resp:
+        ok, status_code = True, 200
+
+        def json(self):
+            return {"idMessage": "ABC123"}
+
+    monkeypatch.setattr(c.session, "request", lambda *a, **k: Resp())
+    assert c.send_text("6281234567890", "halo") == "ABC123"    

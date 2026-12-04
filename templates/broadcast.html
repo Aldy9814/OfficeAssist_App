@@ -5,8 +5,8 @@
     <title>Broadcast Pesan</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
-    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
-    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
     <script src="https://unpkg.com/babel-standalone@6/babel.min.js"></script>
 </head>
 <body>
@@ -117,7 +117,7 @@
                         setShowModal(false);
                         window.location.reload();
                     } else {
-                        alert("Gagal menyimpan data.");
+                        alert((result && (result.pesan || (typeof result.detail === 'string' && result.detail))) || "Gagal menyimpan data.");
                     }
                 } catch (error) {
                     alert('Terjadi kesalahan koneksi saat upload file.');
@@ -143,7 +143,7 @@
                                 <div className="d-flex justify-content-between align-items-center mb-4">
                                     <div>
                                         <h2 className="fw-bold m-0">Jadwal Broadcast WA</h2>
-                                        <p className="text-muted m-0">Kirim pengumuman massal ke seluruh karyawan</p>
+                                        <p className="text-muted m-0">Kirim pengumuman massal ke karyawan. Cek pesan yang masuk lewat menu Chat Demo (pilih karyawan penerima).</p>
                                     </div>
                                     <button className="btn btn-primary" onClick={() => setShowModal(true)}>
                                         <i className="bi bi-send-plus me-2"></i>Buat Pesan Baru
@@ -166,7 +166,7 @@
                                             <tbody>
                                                 {data.length > 0 ? (
                                                     data.map((item, i) => (
-                                                        <tr key={i}>
+                                                        <tr key={item.id}>
                                                             <td className="fw-bold text-muted">#{item.id}</td>
                                                             <td><i className="bi bi-clock me-1"></i> {item.scheduled_time}</td>
                                                             <td><div style={{maxHeight: '60px', overflow: 'hidden', textOverflow: 'ellipsis'}}>{item.message}</div></td>
@@ -177,6 +177,7 @@
                                                             </td>
                                                             <td>
                                                                 {item.status === 'pending' ? <span className="badge bg-warning text-dark">Menunggu</span> : 
+                                                                 item.status === 'processing' ? <span className="badge bg-primary">Mengirim</span> :
                                                                  item.status === 'sukses' ? <span className="badge bg-success">Terkirim</span> :
                                                                  <span className="badge bg-danger">Gagal</span>}
                                                             </td>
