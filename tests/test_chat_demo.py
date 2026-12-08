@@ -52,7 +52,7 @@ def test_dispatcher_fills_meta_normal_and_bot_off(monkeypatch):
         "keyword": None,
         "person": None
     })
-    monkeypatch.setattr(d, "is_bot-enabled", lambda *a, **k: True)
+    monkeypatch.setattr(d, "is_bot_enabled", lambda *a, **k: True)
     meta = {}
     d.handle_message("6281234567890", "halo", ConsoleClient(), meta=meta)
     assert meta["intent"] == "lainnya" and meta["status"] == "sukses" and meta["parsed"]["intent"] == "lainnya"

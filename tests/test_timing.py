@@ -1,6 +1,7 @@
 import os
 
 import services.dispatcher as d
+import services.intent as it
 from services.intent import parse_intent
 from services.wa_client import ConsoleClient
 
@@ -20,7 +21,7 @@ def test_parse_intent_marks_engine(monkeypatch):
 
     monkeypatch.setenv("INTENT_ENGINE", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", "palsu")
-    monkeypatch.setenv("services.intent.parse_with_gemini", lambda text, today: {
+    monkeypatch.setattr("services.intent.parse_with_gemini", lambda text, today: {
         "intent": "lainnya",
         "start_date": "2026-11-18",
         "end_date": "2026-11-18",
@@ -31,5 +32,6 @@ def test_parse_intent_marks_engine(monkeypatch):
 
     def gagal(text, today):
         raise RuntimeError("timeout")
+    
     monkeypatch.setattr("services.intent.parse_with_gemini", gagal)
-    assert parse_intent("status kendaraan")["engine"] == "rules"
+    assert parse_intent("status kendaraan")["engine"] == "rules-fallback"

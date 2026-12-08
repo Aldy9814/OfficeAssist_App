@@ -1,7 +1,7 @@
+import calendar
+import json
 import os
 import re
-import json
-import calendar
 import time
 from datetime import date, timedelta
 from functools import lru_cache
@@ -13,14 +13,17 @@ USAGE_RE = re.compile(r"\b(?:siapa|pemakai|pengguna|yang pakai|yang memakai|yang
                       r"yang bawa|dipakai oleh|dibawa oleh)\b")
 REPORT_WORDS = ("laporan", "rekap", "riwayat", "history")
 VEHICLE_WORDS = ("kendaraan", "mobil", "trip", "perjalanan")
-STATUS_WORDS = ("status", "tersedia", "available", "dipakai, pakai")
+STATUS_WORDS = ("status", "tersedia", "available", "dipakai", "pakai")
 PERSON_RE = re.compile(r"\b(?:pak|bu|bapak|ibu|mas|mbak|sdr|saudara)\s+([a-z]+)\b")
 
+# Plat nomor: 1-2 huruf, 1-4 angka, 1-3 huruf. Tanpa filter, "di 10 mei" / "ke 2 jam"
+# ikut terbaca sebagai plat (DI10MEI, KE2JAM).
 PLATE_RE = re.compile(r"\b([a-z]{1,2})\s?(\d{1,4})\s?([a-z]{1,3})\b")
-MONTH_WORDS = {"jan", "feb", "mar", "apr", "mei", "jun", "jul", "agu", "sep", "okt", "nov", "des"}
+MONTH_WORDS = {"jan", "feb", "mar", "apr", "mei", "jun", "jul", "agu", "ags", "sep", "okt", "nov", "des"}
 IGNORED_SUFFIX = MONTH_WORDS | {"jam", "org"}
 IGNORED_PREFIX = {"di", "ke", "se"}
 
+# Frasa periode yang SUDAH ditangani aturan (urutan penting: yang spesifik dulu)
 PERIODS = (
     ("yesterday", ("kemarin",)),
     ("last_week", ("minggu lalu", "pekan lalu")),
@@ -31,21 +34,24 @@ PERIODS = (
 )
 HANDLED_RE = re.compile("|".join(re.escape(p) for _, ps in PERIODS for p in ps))
 
-_MONTHS = r"jan(?:uari)?|feb(?:ruari)?|mar(?:et)?|apr(?:il)?|mei|juni?|juli?|agu(?:stus)?|sep(?:tember)?|okt(?:ober)?|nov(?:ember)?|des(?:ember)?"
+# Ekspresi waktu yang TIDAK bisa diurai aturan -> serahkan ke Gemini
+_MONTHS = r"jan(?:uari)?|feb(?:ruari)?|mar(?:et)?|apr(?:il)?|mei|juni?|juli?|agu(?:stus)?|ags|sep(?:tember)?|okt(?:ober)?|nov(?:ember)?|des(?:ember)?"
 DATE_HINT_RE = re.compile(
     r"(?:\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b|\b\d{4}-\d{2}-\d{2}\b|"
     r"\b(?:tanggal|tgl|lusa|tadi|sampai|s/d|hingga|antara|senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu|pekan|"
     r"bulan|tahun|kemarin|" + _MONTHS + r")\b|"
     r"\b\d+\s+(?:hari|minggu|pekan|bulan)\b)"
 )
-DOMAIN_HINT_RE =  re.compile(
+DOMAIN_HINT_RE = re.compile(
     r"\b(?:armada|driver|supir|sopir|plat|nopol|pakai|dipakai|bawa|dibawa|motor|"
     r"kendaraan|mobil|trip|perjalanan)\b"
 )
 
+
 def _extract_person(t: str) -> Optional[str]:
     m = PERSON_RE.search(t)
     return m.group(1).title() if m else None
+
 
 def _extract_keyword(t: str) -> Optional[str]:
     for m in PLATE_RE.finditer(t):
@@ -55,21 +61,23 @@ def _extract_keyword(t: str) -> Optional[str]:
         return f"{prefix}{digits}{suffix}".upper()
     return None
 
+
 def resolve_period(period: str, today: date):
     monday = today - timedelta(days=today.weekday())
     if period == "today":
         return today, today
-    elif period == "yesterday":
+    if period == "yesterday":
         d = today - timedelta(days=1)
         return d, d
     if period == "this_week":
         return monday, today
-    elif period == "last_week":
+    if period == "last_week":
         return monday - timedelta(days=7), monday - timedelta(days=1)
     if period == "last_month":
         last_day_prev = today.replace(day=1) - timedelta(days=1)
         return last_day_prev.replace(day=1), last_day_prev
-    return today.replace(day=1), today
+    return today.replace(day=1), today  # this_month
+
 
 def _detect_period(t: str) -> str:
     for name, phrases in PERIODS:
@@ -77,9 +85,6 @@ def _detect_period(t: str) -> str:
             return name
     return "today"
 
-def _extract_keyword(t: str) -> Optional[str]:
-    m = re.search(r"\b([a-z]{1,2})\s?(\d{1,4})\s?([a-z]{1,3})\b", t)
-    return f"{m.group(1)}{m.group(2)}{m.group(3)}".upper() if m else None
 
 def parse_rule_based(text: str, today: Optional[date] = None) -> dict:
     today = today or date.today()
@@ -108,34 +113,49 @@ def parse_rule_based(text: str, today: Optional[date] = None) -> dict:
         "person": person,
     }
 
+
 def _needs_llm(text: str, rule_result: dict) -> bool:
     """True bila aturan berisiko salah, sehingga layak membayar latensi Gemini."""
     t = text.lower()
+    # Buang frasa yang sudah dipahami aturan, sisanya dicek apakah masih ada ekspresi waktu
     if DATE_HINT_RE.search(HANDLED_RE.sub(" ", t)):
         return True
+    # Tidak terklasifikasi tapi terdengar seperti urusan kendaraan
     if rule_result["intent"] == "lainnya" and DOMAIN_HINT_RE.search(t):
         return True
     return False
 
 
-# ------------------- Gemini ---------------------
-GEMINI_TIMEOUT_MS = int(os.getenv("GEMINI_TIMEOUT_MS"))
-GEMINI_COOLDOWN_S = int(os.getenv("GEMINI_COOLDOWN_S"))
+# ------------------------------- Gemini -------------------------------
+def _env_int(name: str, default: int) -> int:
+    # Tahan terhadap variabel yang tidak ada, kosong ("GEMINI_TIMEOUT_MS="), atau bukan angka.
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+GEMINI_TIMEOUT_MS = _env_int("GEMINI_TIMEOUT_MS", 8000)
+GEMINI_COOLDOWN_S = _env_int("GEMINI_COOLDOWN_S", 60)
 _gemini_down_until = 0.0
+
 
 @lru_cache(maxsize=1)
 def _gemini_client():
+    # Dibuat sekali: membuat Client per pesan menambah waktu setup koneksi tiap request.
     from google import genai
     from google.genai import types
     return genai.Client(
-        api_key=os.getenv("GEMII_API_KEY"),
-        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        api_key=os.getenv("GEMINI_API_KEY"),
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),  # milidetik
     )
 
+
 @lru_cache(maxsize=256)
-def _gemini_cached(text: str,today_iso: str) -> tuple:
+def _gemini_cached(text: str, today_iso: str) -> tuple:
+    """Pesan sama di hari yang sama tidak memanggil API lagi. Error tidak ikut di-cache."""
     from google.genai import types
-    
+
     today = date.fromisoformat(today_iso)
     prompt = f"""Kamu adalah pengurai pesan untuk asisten kantor OfficeAssist (bahasa Indonesia).
 Hari ini: {today.isoformat()} ({calendar.day_name[today.weekday()]}). Minggu dimulai hari Senin.
@@ -154,7 +174,7 @@ Keluarkan JSON murni dengan field:
 - "person": nama orang (driver atau penumpang) jika disebut, tanpa sapaan seperti Pak/Bu, selain itu null
 """
     cfg = {"response_mime_type": "application/json", "temperature": 0}
-    budget = os.getenv("GEMINI_THINING_BUDGET")
+    budget = os.getenv("GEMINI_THINKING_BUDGET")  # opsional: "0" mematikan thinking di model yang mendukung
     if budget is not None:
         cfg["thinking_config"] = types.ThinkingConfig(thinking_budget=int(budget))
     resp = _gemini_client().models.generate_content(
@@ -169,23 +189,13 @@ Keluarkan JSON murni dengan field:
     e = date.fromisoformat(data["end_date"])
     if s > e:
         s, e = e, s
-    return {
-        "intent": data["intent"],
-        "start_date": s.isoformat(),
-        "end_date": e.isoformat(),
-        "keyword": data.get("keyword") or None,
-        "person": data.get("person") or None,
-    }
+    return data["intent"], s.isoformat(), e.isoformat(), data.get("keyword") or None, data.get("person") or None
 
-def parse_with_gemini(text: str, today: date):
+
+def parse_with_gemini(text: str, today: date) -> dict:
     intent, s, e, keyword, person = _gemini_cached(" ".join(text.split()), today.isoformat())
-    return {
-        "intent": intent,
-        "start_date": s,
-        "end_date": e,
-        "keyword": keyword,
-        "person": person
-    }
+    return {"intent": intent, "start_date": s, "end_date": e, "keyword": keyword, "person": person}
+
 
 def parse_intent(text: str, today: Optional[date] = None) -> dict:
     """INTENT_ENGINE: hybrid (default) = aturan dulu, Gemini hanya bila ambigu;
@@ -196,12 +206,12 @@ def parse_intent(text: str, today: Optional[date] = None) -> dict:
 
     result = parse_rule_based(text, today)
     result["engine"] = "rules"
-    if engine == "rules" or not os.getenv("GEMIN_API_KEY"):
+    if engine == "rules" or not os.getenv("GEMINI_API_KEY"):
         return result
     if engine == "hybrid" and not _needs_llm(text, result):
         return result
 
-    if time.monotonic() < _gemini_down_until:
+    if time.monotonic() < _gemini_down_until:  # Gemini baru gagal: jangan tunggu timeout lagi
         result["engine"] = "rules-fallback"
         return result
     try:
