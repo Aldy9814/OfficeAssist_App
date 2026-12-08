@@ -32,7 +32,7 @@ class FakeDB:
 VEHICLES = [
     ("v1", {"name":"Test Avanza", "license_plate": "L 1111 TS", "status": "Available"}),
     ("v2", {"name":"Chery Q", "license_plate": "L 8735 LO", "status": "On Trip"}),
-    ("v3", {"name":"Test Avanza", "license_plate": "L 1111 TS", "status": "Available"}),
+    ("v3", {"name": "BYD Atto 1", "license_plate": "L 1984 KF", "status": "Maintenance"}),
 ]
 
 LOGS = [
@@ -68,7 +68,7 @@ def test_status_counts_active_trip_as_in_use(monkeypatch):
     _db(monkeypatch)
     out = vs.get_status_summary()
     assert "Tersedia (1)" in out and "Sedang dipakai (1)" in out and "Maintenance (1)" in out
-    assert "Cherry Q (L 8735 LO) | Rhasen -> Terminal 2 | sejak 09:53 | penumpang: Aldyansyah, Ghazi" in out 
+    assert "Chery Q (L 8735 LO) | Rhasen -> Terminal 2 | sejak 09:53 | penumpang: Aldyansyah, Ghazi" in out 
 
 def test_status_never_drops_a_vehicle(monkeypatch):
     _db(monkeypatch, vehicles=VEHICLES + [("v9", {"name": "Aneh", "license_plate": "-", "status": "Rusak"})])

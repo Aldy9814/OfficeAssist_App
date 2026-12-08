@@ -11,7 +11,7 @@ REPORT_DIR = "uploads/reports"
 USAGE_MAX_ROWS = 10
 
 ACTIVE_LOG_STATUSES = ["On Trip", "In Progress"]
-STATE_LABEL = {"On Trip": "sedang berjalan", "In Progress": "sedang berjalan", "Completet": "selesai"}
+STATE_LABEL = {"On Trip": "sedang berjalan", "In Progress": "sedang berjalan", "Completed": "selesai"}
 
 
 EXCEL_COLUMNS = {
@@ -63,7 +63,7 @@ def fetch_trips(start: date, end: date, keyword: Optional[str]= None,
             "license_plate": v.get("license_plate", "-"),
             "driver_name": d.get("driver_name", "-"),
             "passengers": ", ".join(f"{p.get('name')} ({p.get('nik')})" for p in d.get("passengers", [])) or "-",
-            "passenger_name": ", ".join(p.get("name", "") for p in d.get("passengers", [])) or "-",
+            "passenger_names": ", ".join(p.get("name", "") for p in d.get("passengers", [])) or "-",
             "destination": d.get("destination", "-"),
             "checkout_time": d.get("checkout_time", ""),
             "checkin_time": d.get("checkin_time") or "-",
@@ -95,7 +95,7 @@ def format_summary(rows: List[dict], start: date, end: date) -> str:
         return f"Laporan Kendaraan ({period})\nTidak ada perjalanan pada periode ini."
 
     done = [r for r in rows if r["status"] == "Completed"]
-    active = [r for r in rows if r["status"] in AC]
+    active = [r for r in rows if r["status"] in ACTIVE_LOG_STATUSES]
     total_km = sum(
         r["end_km"] - r["start_km"]
         for r in done
@@ -118,7 +118,7 @@ def format_usage(rows: List[dict], start: date, end: date, max_rows: int = USAGE
 
     lines = [f"Pemakaian Kendaraan ({period})", f"Total: {len(rows)} perjalanan"]
     for r in rows[:max_rows]:
-        state = {"In Progress": "sedang berjalan", "Completed": "selesai"}.get(r["status"], r["status"])
+        state = STATE_LABEL.get(r["status"], r["status"])
         lines.append(
             f"\n{_ddmm(r['checkout_time'])} {_hhmm(r['checkout_time'])} | {r['vehicle_name']} ({r['license_plate']})\n"
             f"  Driver: {r['driver_name']}\n"
@@ -135,7 +135,7 @@ def get_status_summary() -> str:
     active_logs = {}
     for doc in db.collection("trip_logs").where(filter=FieldFilter("log_status", "in", ACTIVE_LOG_STATUSES)).stream():
         x = doc.to_dict()
-        active_logs[x.get()]
+        active_logs[x.get("vehicle_id")] = x
 
 
     available, maintenance, in_use, other = [], [], [], []
@@ -145,17 +145,13 @@ def get_status_summary() -> str:
         status = v.get("status")
         if d.id in active_logs:
             in_use.append((d.id, label))
-        elif status == "Available":
-            available.append(label)
         elif status == "Maintenance":
             maintenance.append(label)
+        elif status == "Available":
+            available.append(label)
         else:
             other.append(f"{label} [{status}]")
 
-    active_logs = {}
-    for doc in db.collection("trip_logs").where(filter=FieldFilter("log_status", "==", "In Progress")).stream():
-        x = doc.to_dict()
-        active_logs[x.get("vehicle_id")] = x
 
     lines = ["Status Kendaraan Saat Ini", f"Tersedia ({len(available)})"]
     lines += [f" - {a}" for a in available] or [" -"]
