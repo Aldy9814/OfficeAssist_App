@@ -71,10 +71,17 @@ def record(
                 "provider, provider_message_id, attachment_type, file_path, message, created_at) "
                 "VALUES (:bid, :eid, :phone, :status, :error, :provider, :pmid, :atype, :fpath, :msg, :ts)"
             ), {
-                "bid": broadcast_id, "eid": None if employee_id is None else str(employee_id), "phone": phone,
-                "status": status, "error": (error or None) and error[:500], "provider": provider,
-                "pmid": provider_message_id and str(provider_message_id)[:128], "atype": attachment_type,
-                "fpath": file_path, "msg": message, "ts": datetime.now(),
+                "bid": broadcast_id, 
+                "eid": None if employee_id is None else str(employee_id), 
+                "phone": phone,
+                "status": status, 
+                "error": (error or None) and error[:500], 
+                "provider": provider,
+                "pmid": provider_message_id and str(provider_message_id)[:128], 
+                "atype": attachment_type,
+                "fpath": file_path, 
+                "msg": message, 
+                "ts": datetime.now(),
             })
     except Exception as e:
         _warn(f"gagal mencatat pengiriman: {e}")
@@ -85,16 +92,16 @@ def fetch_for_phone(phone: str,after_id: Optional[int] = None, limit: int = 5) -
     with _get_engine().connect() as conn:
         if after_id is None:
             rows = conn.execute(text(
-                "SELECT * FROM broadcast_deliveries WHERE whatsapp_numbber = :p ORDER BY id DESC LIMIT :n"
+                "SELECT * FROM broadcast_deliveries WHERE whatsapp_number = :p ORDER BY id DESC LIMIT :n"
             ), {"p": phone, "n": limit}).fetchall()
-            rows = List(reversed(rows))
+            rows = list(reversed(rows))
         else:
             rows = conn.execute(text(
-                "SELECT * FROM broadcast_deliveries WHERE whatsapp_"
+                "SELECT * FROM broadcast_deliveries WHERE whatsapp_number = :p AND id > :a ORDER BY id ASC LIMIT 50"
             ), {"p": phone, "a": after_id}).fetchall()
     items = []
     for r in rows:
-        d = dict(r.mapping)
+        d = dict(r._mapping)
         d["created_at"] = str(d.get("created_at"))[:19]
         items.append(d)
     return items, (items[-1]["id"] if items else (after_id or 0))

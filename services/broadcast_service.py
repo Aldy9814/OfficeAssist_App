@@ -28,7 +28,7 @@ def _get_engine():
     global _engine
     if _engine is None:
         from sqlalchemy import create_engine
-        _engine = create_engine(os.getenv("DATABASE_URL"))
+        _engine = create_engine(os.getenv("DATABASE_URL"), pool_pre_ping=True, pool_recycle=1800)
     return _engine
 
 def _now() -> datetime:
@@ -189,7 +189,7 @@ def process_broadcast(b: dict, employees: List[dict], client, dry_run: bool = Tr
             row["result"] = f"skipped: nomor tidak valid ({phone})"
             failed += 1
         elif duplicate:
-            row["result"] = "skipped: nomor duplicate"
+            row["result"] = "skipped: nomor duplikat"
         elif file_error:
             row["result"] = ("would_fail: " if dry_run else "failed: ") + file_error
             failed += 1
